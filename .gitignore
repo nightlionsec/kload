@@ -1,1 +1,4 @@
 /dist/
+.codex/agents/
+.codex/kload/
+.agents/skills/

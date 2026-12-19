@@ -60,14 +60,14 @@ class Fixture:
                 return self.message("Implicit skill delivery verified.")
             assert self.parent_calls == 0, "implicit skill read did not deliver complete knowledge"
             self.parent_calls += 1
-            command = "head -n 2 " + str(self.project / ".agents/skills/delivery-skill/SKILL.md")
+            command = "head -n 2 " + str(self.project.parent / ".agents/skills/delivery-skill/SKILL.md")
             tools = {t.get("name"): t for t in request.get("tools", [])}
             if "exec_command" in tools:
                 return self.call("exec_command", {"cmd": command, "max_output_tokens": 40})
             if "shell_command" in tools:
                 return self.call("shell_command", {"command": command})
             raise AssertionError("No native shell tool: " + str(list(tools)))
-        if self.mode in ("agent", "agent-missing"):
+        if self.mode in ("agent", "agent-missing", "shortcut", "picker", "pipeline"):
             if self.mode == "agent-missing" and self.parent_calls:
                 assert "AGENT_BODY_MARKER" not in text, "missing knowledge did not block native spawning"
                 assert "kload:" in text and "payload.md" in text, "missing-knowledge denial was not returned to the parent"
@@ -75,10 +75,16 @@ class Fixture:
                 return self.message("Missing knowledge blocked before spawning.")
             if complete:
                 assert "AGENT_BODY_MARKER" in text
+                if self.mode == "pipeline":
+                    assert "Pipeline delivery-flow, worker" in text
                 assert request.get("model") == "kload-fixture", "child did not inherit the Codex model"
                 self.child_delivered.set()
-                return self.message("Native child agent delivery verified.")
+                return self.message("Native child agent delivery verified.\nKLOAD: DONE")
             if self.parent_calls == 0:
+                if self.mode in ("shortcut", "picker"):
+                    assert "Kload dispatch: agent delivery-agent." in text
+                if self.mode == "pipeline":
+                    assert "Kload dispatch: pipeline delivery-flow." in text
                 self.parent_calls += 1
                 tools = {t.get("name"): t for t in request.get("tools", [])}
                 namespace = next((t for t in request.get("tools", []) if t.get("type") == "namespace" and any(c.get("name") == "spawn_agent" for c in t.get("tools", []))), None)
@@ -172,15 +178,19 @@ def main():
         agent = "---\nname: delivery-agent\ndescription: A diagnostic agent for the delivery fixture.\nmodel: claude-opus-5\nknowledge_files: [payload.md]\n---\nAGENT_BODY_MARKER\nReport the injected knowledge. Do not call any tools.\n"
         (project / ".claude/skills/delivery-skill/SKILL.md").write_text(skill)
         (project / ".claude/agents/delivery-agent.md").write_text(agent)
+        (project / ".claude/pipelines").mkdir()
+        (project / ".claude/pipelines/delivery-flow.md").write_text(
+            "---\nname: delivery-flow\ndescription: Verify the fixture.\nstages:\n  - name: verify\n    agent: delivery-agent\n---\n")
         cfg = {"autoDiscover": False, "agentDirs": [str(project / ".claude/agents")],
+               "pipelineDirs": [str(project / ".claude/pipelines")],
                "skillDirs": [str(project / ".claude/skills")], "knowledgeDirs": [str(project / ".claude/knowledge")]}
         (config_dir / "kload.json").write_text(json.dumps(cfg))
         (project / ".codex").mkdir(exist_ok=True)
         (project / ".codex/kload.json").write_text(json.dumps(cfg))
         # A child-only Codex configuration is intentional test isolation; the
         # interactive shell and the user's real config are never changed.
-        env = dict(os.environ, CODEX_HOME=str(config_dir), CLAUDE_CONFIG_DIR=str(claude_dir),
-                   KLOAD_CODEX_DIR=str(config_dir), KLOAD_SKILLS_DIR=str(root / "user-skills"))
+        env = dict(os.environ, HOME=str(root), CODEX_HOME=str(config_dir), CLAUDE_CONFIG_DIR=str(claude_dir),
+                   KLOAD_CODEX_DIR=str(config_dir), KLOAD_SKILLS_DIR=str(root / ".agents/skills"))
         subprocess.run(["node", str(REPO / "scripts/codex.js"), "sync", str(project)], env=env, check=True, capture_output=True)
         hooks = json.loads((REPO / "codex/hooks.json").read_text())
         for groups in hooks["hooks"].values():
@@ -210,6 +220,9 @@ requires_openai_auth = false
             prompts = {"explicit": "$delivery-skill report its delivered knowledge.",
                        "implicit": "Apply the delivery fixture workflow by reading its registered skill file.",
                        "agent": "Spawn the delivery-agent agent for the diagnostic, without forking context, and wait for it.",
+                       "shortcut": "@delivery-agent run the diagnostic",
+                       "picker": "$delivery-agent run the diagnostic",
+                       "pipeline": "@delivery-flow run the diagnostic",
                        "agent-missing": "Spawn the delivery-agent agent for the diagnostic and report any dependency failure."}
             for mode, prompt in prompts.items():
                 if len(sys.argv) > 1 and mode != sys.argv[1]:
@@ -232,6 +245,9 @@ requires_openai_auth = false
                     raise AssertionError(f"{mode} delivery failed (CLI exit {result.returncode})")
                 if mode == "agent-missing":
                     print("PASS missing knowledge blocked native agent spawning before any child model request")
+                elif mode == "pipeline":
+                    assert not list((config_dir / "kload/runs").glob("*.json")), "pipeline did not finish"
+                    print("PASS pipeline dispatch, child delivery, and completion")
                 else:
                     print(f"PASS {mode}: complete {len(payload.encode())}-byte payload in actual Codex model request; sha256={hashlib.sha256(payload.encode()).hexdigest()}")
             if "agent" in fixture.delivered:

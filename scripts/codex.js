@@ -7,6 +7,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const K = require('./kload.js');
+const pipelines = require('./pipelines.js');
 
 const HOME = os.homedir();
 const CODEX = process.env.KLOAD_CODEX_DIR || process.env.CODEX_HOME || path.join(HOME, '.codex');
@@ -57,7 +58,8 @@ function config(cwd) {
     const overrides = json(f);
     Object.assign(cfg, overrides);
   }
-  for (const [key, leaf] of [['agentDirs', 'agents'], ['skillDirs', 'skills'], ['knowledgeDirs', 'knowledge']]) {
+  cfg.pipelineDirs ??= ['{cwd}/.claude/pipelines', '{claude}/pipelines'];
+  for (const [key, leaf] of [['agentDirs', 'agents'], ['skillDirs', 'skills'], ['knowledgeDirs', 'knowledge'], ['pipelineDirs', 'pipelines']]) {
     if (!Array.isArray(cfg[key]) || cfg[key].some((p) => typeof p !== 'string')) throw new Error(`${key} must be an array of paths`);
     cfg[key] = K.effectiveDirs(cfg[key].map((p) => p.replaceAll('{codex}', CODEX)), cwd, cfg, leaf);
   }
@@ -139,7 +141,7 @@ function snapshot(kind, name, source, cwd) {
 }
 
 function receipt(snap, channel) {
-  return { kind: snap.kind, name: snap.name, source: real(snap.source), sourceSha256: snap.sourceSha256, channel,
+  return { kind: snap.kind, name: snap.name, source: real(snap.source), sourceSha256: snap.sourceSha256, channel, pipeline: snap.pipeline,
     files: snap.records.map((r) => ({ name: r.declared, path: r.realPath, bytes: r.bytes, lines: r.lines, sha256: r.sha256 })) };
 }
 
@@ -162,11 +164,11 @@ function skillView(snap) {
 
 function sources(cfg, kind) {
   const found = new Map();
-  for (const dir of cfg[kind === 'agent' ? 'agentDirs' : 'skillDirs']) {
+  for (const dir of cfg[kind + 'Dirs']) {
     if (!exists(dir)) continue;
     for (const item of fs.readdirSync(dir).sort()) {
       const source = kind === 'agent' || item.endsWith('.md') ? path.join(dir, item) : path.join(dir, item, 'SKILL.md');
-      if (kind === 'agent' && !item.endsWith('.md')) continue;
+      if (kind !== 'skill' && !item.endsWith('.md')) continue;
       const name = item.replace(/\.md$/, '');
       if (!safeName(name) || found.has(name)) continue;
       if (exists(source)) {
@@ -203,9 +205,40 @@ function pathsFor(scope, kind, name) {
   return { target, link, view: kind === 'agent' ? target : path.join(target, 'SKILL.md') };
 }
 
-function syncScope(scope) {
-  fs.mkdirSync(scope.generated, { recursive: true });
-  const lock = path.join(scope.generated, '.sync-lock');
+function registerShortcuts(scope, cfg, entries, inherited, errors, updated) {
+  const reserved = new Set();
+  const definitions = Object.values(entries).filter(entry => !entry.error && ['agent', 'pipeline'].includes(entry.kind));
+  for (const entry of definitions) {
+    if (entry.kind === 'agent' && cfg.agentShortcuts === false) continue;
+    let name = entry.name;
+    const taken = candidate => {
+      const dest = pathsFor(scope, 'skill', candidate);
+      const prior = inherited.get('shortcut:' + candidate);
+      const skill = inherited.get('skill:' + candidate);
+      return reserved.has(candidate) || entries['skill:' + candidate] || (skill && !skill.error) ||
+        (prior && prior.route !== entry.kind + ':' + entry.name) || (exists(dest.link) && !ownedLink(dest.link, dest.target));
+    };
+    if (taken(name)) name = entry.kind + '-' + name;
+    if (taken(name)) {
+      errors.push('Shortcut name conflict: ' + name);
+      continue;
+    }
+    reserved.add(name);
+    const key = 'shortcut:' + name;
+    const dest = pathsFor(scope, 'skill', name);
+    const description = (entry.kind === 'agent' ? 'Agent: ' : 'Pipeline: ') + entry.description.slice(0, 880);
+    const text = `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n<!-- ${OWNER} -->\n\n` +
+      `Only on explicit invocation, follow the kload dispatch for ${entry.kind} ${entry.name}. ` +
+      'If the dispatch is missing, stop and report that the kload hook did not run. Do not perform this task yourself.\n';
+    if (atomicWrite(dest.view, text)) updated.push(key);
+    fs.mkdirSync(path.dirname(dest.link), { recursive: true });
+    if (!exists(dest.link)) fs.symlinkSync(dest.target, dest.link);
+    entries[key] = { kind: 'shortcut', name, ...dest, route: entry.kind + ':' + entry.name };
+  }
+}
+
+function withLock(lock, action) {
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
   const deadline = Date.now() + 4000;
   while (true) {
     try { fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, 'pid'), String(process.pid)); break; }
@@ -213,23 +246,42 @@ function syncScope(scope) {
       if (e.code !== 'EEXIST') throw e;
       try { const pid = Number(fs.readFileSync(path.join(lock, 'pid'), 'utf8')); if (pid) process.kill(pid, 0); }
       catch (e) { if (e.code === 'ESRCH') { fs.rmSync(lock, { recursive: true }); continue; } }
-      if (Date.now() >= deadline) throw new Error('Another kload refresh is still running');
+      if (Date.now() >= deadline) throw new Error('Another kload operation is still running');
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
     }
   }
-  try {
+  try { return action(); }
+  finally { fs.rmSync(lock, { recursive: true, force: true }); }
+}
+
+function syncScope(scope, inherited) {
+  return withLock(path.join(scope.generated, '.sync-lock'), () => {
     const file = path.join(scope.generated, 'manifest.json');
     const previous = json(file, { entries: {} });
     const entries = {}, errors = [], updated = [];
     const cfg = config(scope.cwd);
-    for (const kind of ['agent', 'skill']) for (const [name, source] of sources(cfg, kind)) {
+    for (const directory of [scope.agents, scope.skills]) {
+      if ([...cfg.agentDirs, ...cfg.skillDirs, ...cfg.pipelineDirs, ...cfg.knowledgeDirs].some(source => real(source) === real(directory))) {
+        throw new Error('Refusing to write registrations into a source directory: ' + directory);
+      }
+    }
+    for (const kind of ['agent', 'skill', 'pipeline']) for (const [name, source] of sources(cfg, kind)) {
       const key = `${kind}:${name}`;
-      const dest = pathsFor(scope, kind, name);
+      const dest = kind === 'pipeline' ? {} : pathsFor(scope, kind, name);
       const entry = { kind, name, source, ...dest, cwd: scope.cwd };
       entries[key] = entry;
       try {
-        if (exists(dest.link) && !ownedLink(dest.link, dest.target)) throw new Error(`Existing registration is owned elsewhere: ${dest.link}`);
-        const snap = snapshot(kind, name, source, scope.cwd);
+        if (dest.link && exists(dest.link) && !ownedLink(dest.link, dest.target)) throw new Error(`Existing registration is owned elsewhere: ${dest.link}`);
+        const snap = kind === 'pipeline' ? pipelines.read(source, name) : snapshot(kind, name, source, scope.cwd);
+        const parent = inherited.get(key);
+        if (parent && !parent.error && real(parent.source) === real(source) &&
+            JSON.stringify(parent.settings) === JSON.stringify(snap.settings) &&
+            (kind !== 'skill' || JSON.stringify(parent.files) === JSON.stringify(receipt(snap, 'generated').files))) {
+          delete entries[key];
+          continue;
+        }
+        entry.description = snap.description;
+        if (kind === 'pipeline') continue;
         let content;
         if (kind === 'agent') {
           // Runtime-specific settings only. The legacy model, tools and turn
@@ -266,22 +318,33 @@ function syncScope(scope) {
       } catch (e) {
         entry.error = e.message;
         errors.push(`${key}: ${e.message}`);
-        if (ownedLink(dest.link, dest.target)) fs.unlinkSync(dest.link);
+        if (dest.link && ownedLink(dest.link, dest.target)) fs.unlinkSync(dest.link);
       }
     }
+    registerShortcuts(scope, cfg, entries, inherited, errors, updated);
     for (const [key, old] of Object.entries(previous.entries)) if (!entries[key]) {
-      if (!safeName(old.name) || !['agent', 'skill'].includes(old.kind)) continue;
+      if (!safeName(old.name) || !['agent', 'skill', 'shortcut', 'pipeline'].includes(old.kind)) continue;
+      if (old.kind === 'pipeline') continue;
       const dest = pathsFor(scope, old.kind, old.name);
+      if (old.kind !== 'agent' && (entries['skill:' + old.name] || entries['shortcut:' + old.name])) continue;
       if (ownedLink(dest.link, dest.target)) fs.unlinkSync(dest.link);
+      if (old.kind === 'shortcut' || inherited.has(key)) continue;
       // Keep a tombstone so a cached agent type cannot run stale instructions.
       entries[key] = { ...old, ...dest, error: 'Source definition was removed' };
     }
     atomicWrite(file, JSON.stringify({ version: 1, entries }, null, 2) + '\n');
     return { scope: scope.root || 'user', updated, errors, entries };
-  } finally { fs.rmSync(lock, { recursive: true, force: true }); }
+  });
 }
 
-function synchronize(cwd) { return scopes(cwd).map(syncScope); }
+function synchronize(cwd) {
+  const inherited = new Map();
+  return scopes(cwd).map(scope => {
+    const result = syncScope(scope, inherited);
+    for (const [key, entry] of Object.entries(result.entries)) inherited.set(key, entry);
+    return result;
+  });
+}
 
 function capabilities(cwd) {
   const selected = new Map();
@@ -289,9 +352,12 @@ function capabilities(cwd) {
     const manifest = json(path.join(scope.generated, 'manifest.json'), { entries: {} });
     for (const [key, entry] of Object.entries(manifest.entries)) {
       if (selected.has(key)) continue;
-      if (!safeName(entry.name) || !['agent', 'skill'].includes(entry.kind)) continue;
+      if (!safeName(entry.name)) continue;
+      if (entry.kind === 'pipeline') { selected.set(key, entry); continue; }
+      if (!['agent', 'skill', 'shortcut'].includes(entry.kind)) continue;
+      if (entry.kind === 'shortcut' && selected.has('skill:' + entry.name)) continue;
       const dest = pathsFor(scope, entry.kind, entry.name);
-      if (exists(dest.link) && !ownedLink(dest.link, dest.target)) { selected.set(key, null); continue; }
+      if ((entry.kind === 'shortcut' || exists(dest.link)) && !ownedLink(dest.link, dest.target)) { selected.set(key, null); continue; }
       selected.set(key, { ...entry, ...dest });
     }
   }
@@ -308,12 +374,13 @@ function logReceipt(input, snap, channel) {
 function loadEntry(entry, cwd) {
   // Resolve on every invocation; the receipt and injected bytes use one read.
   if (!entry) return null;
-  if (entry.error && !exists(entry.source)) throw new Error(`${entry.name}: ${entry.error}`);
+  if (entry.error) throw new Error(`${entry.name}: ${entry.error}`);
   return snapshot(entry.kind, entry.name, entry.source, cwd);
 }
 
 function deny(event, message) {
   const reason = `kload: ${message}`;
+  if (event === 'SubagentStop') return { systemMessage: reason };
   if (event === 'UserPromptSubmit') return { decision: 'block', reason };
   if (event === 'PreToolUse') return { hookSpecificOutput: { hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: reason } };
   // SubagentStart cannot cancel a child. PreToolUse is the normal launch gate.
@@ -338,9 +405,108 @@ function strings(value) {
   return [];
 }
 
+function routePrompt(prompt, entries) {
+  const match = /^\s*([@$])([a-zA-Z0-9][\w-]*)(?=\s|$)/.exec(prompt);
+  if (!match) return null;
+  const [, prefix, name] = match;
+  if (prefix === '@') {
+    for (const kind of ['agent', 'pipeline']) {
+      const key = kind + ':' + name;
+      if (entries.get(key)) return key;
+    }
+  }
+  return entries.get('shortcut:' + name)?.route;
+}
+
+function dispatchOutput(input, text, limit) {
+  if (Buffer.byteLength(text) > limit) throw new Error('Dispatch exceeds maxContextBytes');
+  return { systemMessage: text.split('\n')[0], hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: text } };
+}
+
+function pipelineEvent(input, cwd, entries, route, spawn) {
+  const starting = route && route.startsWith('pipeline:');
+  const file = path.join(CODEX, 'kload', 'runs', hash(input.session_id || '') + '.json');
+  if (!starting && !exists(file)) return null;
+  if (!input.session_id) throw new Error('Pipelines require a session ID');
+  return withLock(file + '.lock', () => updateRun(file, input, cwd, entries, route, spawn, starting));
+}
+
+function updateRun(file, input, cwd, entries, route, spawn, starting) {
+  const event = input.hook_event_name;
+  const submitting = event === 'UserPromptSubmit' && !input.agent_id;
+  const prompt = String(input.prompt || '').trim();
+  if (submitting && prompt === 'kload cancel') {
+    fs.rmSync(file, { force: true });
+    return dispatchOutput(input, 'Kload pipeline tracking cancelled. Stop any running child separately. Do not continue.', 1024);
+  }
+  const state = json(file, null);
+  if (!state && !starting) return null;
+  if (starting && state) throw new Error('A pipeline is active. Finish it or type "kload cancel" first.');
+  const run = state || { name: route.slice('pipeline:'.length), index: 0, cwd };
+  const entry = entries.get('pipeline:' + run.name);
+  if (!entry || entry.error || run.cwd !== cwd) throw new Error(entry?.error || 'Pipeline unavailable here; type "kload cancel" to reset.');
+  const plan = pipelines.read(entry.source, entry.name);
+  if (run.hash && run.hash !== plan.hash) throw new Error('Pipeline changed. Use "kload cancel" and restart.');
+  run.hash = plan.hash;
+  const save = () => {
+    if (run.index === plan.steps.length && !run.paused) fs.rmSync(file, { force: true });
+    else atomicWrite(file, JSON.stringify(run));
+  };
+  if (event === 'SubagentStop') {
+    pipelines.advance(run, plan, input);
+    save();
+    return null;
+  }
+  const load = (kind, name) => {
+    const snap = loadEntry(entries.get(kind + ':' + name), cwd);
+    if (!snap) throw new Error('Missing pipeline ' + kind + ': ' + name);
+    return snap;
+  };
+  const prepare = index => {
+    const snap = pipelines.prepare(plan, index, load, index === run.index ? run.workerHash : undefined);
+    if (Buffer.byteLength(bundle(snap)) > snap.cfg.maxContextBytes) throw new Error(snap.name + ': stage exceeds maxContextBytes');
+    return snap;
+  };
+  if (submitting) {
+    const limit = config(cwd).maxContextBytes;
+    if (starting) {
+      for (let index = 0; index < plan.steps.length; index++) prepare(index);
+    } else if (prompt === 'kload approve') {
+      if (!run.paused) throw new Error('No pending checkpoint');
+      delete run.paused;
+      if (run.index === plan.steps.length) {
+        save();
+        return dispatchOutput(input, 'Kload final checkpoint approved. Report the completed pipeline.', limit);
+      }
+    } else {
+      if (route) throw new Error('A pipeline is active. Finish it or type "kload cancel" first.');
+      if (run.paused || run.failed) return dispatchOutput(input, run.paused ?
+        'Paused for "kload approve". Do not proceed without it.' : 'Pipeline failed. Stop and request "kload cancel" before restarting.', limit);
+      return null;
+    }
+    const result = dispatchOutput(input, pipelines.dispatch(plan, run), limit);
+    save();
+    return result;
+  }
+  if (!spawn && event !== 'SubagentStart') return null;
+  if (run.paused) throw new Error('Awaiting "kload approve" from the user');
+  if (run.failed) throw new Error('Pipeline failed; stop and request "kload cancel"');
+  if (run.child) throw new Error('Wait for the current pipeline child to finish');
+  const step = plan.steps[run.index];
+  if ((spawn || input.agent_type) !== step.agent) throw new Error('Expected pipeline agent: ' + step.agent);
+  const snap = prepare(run.index);
+  if (spawn) return { systemMessage: 'kload: verified pipeline stage ' + step.stage.name };
+  if (!input.agent_id) throw new Error('Missing pipeline child ID');
+  const result = contextOutput(input, [snap], 'subagent-start');
+  run.child = input.agent_id;
+  if (!step.review) run.workerHash = snap.signature;
+  save();
+  return result;
+}
+
 function handle(input) {
   const cwd = path.resolve(input.cwd || process.cwd()), event = input.hook_event_name;
-  if (!['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'SubagentStart'].includes(event)) return null;
+  if (!['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'SubagentStart', 'SubagentStop'].includes(event)) return null;
   try {
     if (event === 'SessionStart' || event === 'UserPromptSubmit') {
       const results = synchronize(cwd);
@@ -348,7 +514,23 @@ function handle(input) {
       if (event === 'SessionStart') return errors.length ? { systemMessage: `kload refresh: ${errors.join('; ')}` } : null;
     }
     const entries = capabilities(cwd);
+    const ti = input.tool_input || {};
+    const spawning = event === 'PreToolUse' && ['spawn_agent', 'Agent', 'Task'].includes(input.tool_name);
+    const route = event === 'UserPromptSubmit' && !input.agent_id && routePrompt(input.prompt, entries);
+    if (spawning || event === 'SubagentStart' || event === 'SubagentStop' || (event === 'UserPromptSubmit' && !input.agent_id)) {
+      const result = pipelineEvent(input, cwd, entries, route, spawning && (ti.agent_type || ti.subagent_type || 'default'));
+      if (result || event === 'SubagentStop') return result;
+    }
     if (event === 'UserPromptSubmit') {
+      if (route) {
+        const agent = loadEntry(entries.get(route), cwd);
+        if (!agent || agent.kind !== 'agent') throw new Error('Unavailable shortcut: ' + route);
+        return dispatchOutput(input, `Kload dispatch: agent ${agent.name}.\n` +
+          `The user explicitly requests native delegation. Call spawn_agent with agent_type="${agent.name}", fork_context=false, ` +
+          'and the task after the shortcut. Ask for the task if missing. Wait for the child and report its result. ' +
+          'The child receives its own instructions and knowledge. Never substitute another agent or do the work yourself. ' +
+          'If unavailable, stop and suggest a fresh thread.', agent.cfg.maxContextBytes);
+      }
       const names = [...new Set([...String(input.prompt || '').matchAll(/(?:^|[\s(])\$([a-zA-Z0-9][a-zA-Z0-9_-]*)(?![\w:-])/g)].map((m) => m[1]))];
       return contextOutput(input, names.map((n) => loadEntry(entries.get(`skill:${n}`), cwd)).filter(Boolean), 'explicit-skill');
     }
@@ -356,8 +538,7 @@ function handle(input) {
       const snap = loadEntry(entries.get(`agent:${input.agent_type}`), cwd);
       return contextOutput(input, snap ? [snap] : [], 'subagent-start');
     }
-    const ti = input.tool_input || {};
-    if (['spawn_agent', 'Agent', 'Task'].includes(input.tool_name)) {
+    if (spawning) {
       const name = ti.agent_type || ti.subagent_type;
       const snap = loadEntry(entries.get(`agent:${name}`), cwd);
       // Native agent files carry runtime settings; this preflight gates missing
@@ -389,6 +570,8 @@ function main() {
     const results = synchronize(path.resolve(process.argv[3] || process.cwd()));
     console.log(JSON.stringify(results.map(({ entries, ...r }) => ({ ...r,
       agents: Object.values(entries).filter((e) => e.kind === 'agent' && !e.error).length,
+      pipelines: Object.values(entries).filter(entry => entry.kind === 'pipeline' && !entry.error).length,
+      shortcuts: Object.values(entries).filter(entry => entry.kind === 'shortcut' && !entry.error).length,
       skills: Object.values(entries).filter((e) => e.kind === 'skill' && !e.error).length })), null, 2));
     return results.some((r) => r.errors.length) ? 1 : 0;
   }

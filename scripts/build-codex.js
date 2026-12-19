@@ -12,6 +12,7 @@ const files = {
   'codex/plugin.json': '.codex-plugin/plugin.json',
   'codex/hooks.json': 'hooks/hooks.json',
   'scripts/codex.js': 'scripts/codex.js',
+  'scripts/pipelines.js': 'scripts/pipelines.js',
   'scripts/kload.js': 'scripts/kload.js',
   'codex/README.md': 'README.md',
 };

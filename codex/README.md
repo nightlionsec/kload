@@ -27,7 +27,7 @@ For a personal marketplace whose `kload` entry uses `./plugins/kload`, point
 codex plugin add kload@personal
 ```
 
-Review/trust the four kload hooks in `/hooks`, and start a new Codex thread.
+Review/trust the five kload hooks in `/hooks`, including `SubagentStop`, and start a new Codex thread.
 After changing plugin code, rebuild, assign a new plugin cachebuster/version,
 and reinstall. Editing authored agent/skill/knowledge files only needs refresh.
 
@@ -43,7 +43,8 @@ User skill views and manifests live under `~/.codex/kload/generated`, with
 skill symlinks in `~/.agents/skills`. Generated agent TOML is written directly
 into `~/.codex/agents`: Codex 0.153.2 lists symlinked agent TOML but rejects it
 at launch. These files are generated adapters, never separately authored agents.
-Project skill views live under
+Inherited registrations are reused. Refresh retires kload-owned project
+duplicates, not hand-written registrations. Project-specific skill views live under
 `<project>/.codex/kload/generated`, with project-local registrations. Project
 scopes are directories containing `.claude`, `.codex/kload.json`, or native
 agent/skill registration folders; their views
@@ -62,10 +63,67 @@ Changes during a turn are read again at invocation. New agent names may require
 a new thread because Codex's native agent catalog is created at thread startup.
 Source changes that affect agent model settings also require a fresh thread.
 
-Invoke a skill with `$skill-name`, or ask Codex to use it. For an agent, ask
-Codex to delegate to the named native agent, for example, “Use the data-review
-agent to review this dataset.” Reading an agent's Markdown in the main thread
-is not an agent invocation and does not trigger SubagentStart.
+## Shortcuts
+
+Start the prompt with `@proofreader check the introduction`, or choose
+`proofreader` in the `@` picker (it inserts `$proofreader`). The generated skill
+only names the route. The prompt hook asks Codex to spawn the named native
+agent and wait for it. This is model-mediated delegation, not a new CLI
+command. Check the child and its receipt; a shortcut alone is not proof of
+execution. You can still ask for native delegation without using a shortcut.
+
+Existing skills keep their `$name`. If a name is taken, the picker shortcut
+uses `agent-name` or `pipeline-name`. A literal leading `@name` prefers the
+agent, then the pipeline. Mentions later in prose do not start workflows.
+Set `"agentShortcuts": false` to omit agent picker entries. Use `$skill-name`
+as before for ordinary skills. Only use definitions from trusted sources.
+
+## Pipelines
+
+Put a frontmatter-only Markdown file in `.claude/pipelines/` or configure
+`"pipelineDirs": ["~/shared/pipelines"]` in `~/.codex/kload.json`. No remote
+service or repository layout is required. Example `publish.md`:
+
+```yaml
+---
+name: publish
+description: Prepare a draft, review it, then format it after approval.
+stages:
+  - name: draft
+    agent: writer
+    skill: style
+    control_agent: proofreader
+    checkpoint: true
+  - name: format
+    agent: formatter
+---
+```
+
+Start with `@publish prepare the release notes`. Names must resolve to registered
+definitions. Before the first launch kload checks every stage, required file
+and combined payload size. Workers get the stage, their instructions, optional
+skill and declared knowledge. Reviewers receive their own instructions plus
+the worker requirements and deduplicated references. If the worker sources or
+references change before review, restart rather than review different inputs.
+
+The format accepts a JSON object between the delimiters or a limited YAML
+subset: flat scalar properties, a two-space indented `stages` list of flat
+objects and optional flat `config`. JSON blocks (`stages: |` or `config: |`)
+are also supported. Each stage needs a unique `name` and an `agent`. Optional
+`control_agent` overrides `config.control_agent`; `skip_review: true` disables
+review for that stage. `checkpoint` requires explicit approval **after** any
+review. Only `ready` pipelines (the default) run. Other stage and config values
+are context, not executable settings, retries, credentials, or authorization.
+
+One run per session. The parent passes inputs and results, waits for each child
+and stops at checkpoints. The stop hook requires a final line `KLOAD: DONE`
+from a worker or `KLOAD: PASS` from a reviewer. Missing or negative verdicts
+halt progression. Reply exactly `kload approve` to release a checkpoint or
+`kload cancel` to discard run state (this does not terminate an existing child).
+State under `~/.codex/kload/runs/` stores progress and fingerprints, not message
+contents. These gates constrain native agent launches, not arbitrary tool use;
+they are not a sandbox or a guarantee of output correctness. Without the
+stop hook a run cannot advance. Cancel it, enable the hook and start over.
 
 ## Knowledge delivery
 
@@ -145,7 +203,8 @@ and tool configuration. Delivery parity is not execution/tool parity.
 ## Validation
 
 ```bash
-node --test test/codex.test.js
+node --test test/codex.test.js test/pipelines.test.js
+python3 test/codex-runtime.py
 node test/discovery.js
 bash test/failopen.sh
 node test/parse-corpus.js

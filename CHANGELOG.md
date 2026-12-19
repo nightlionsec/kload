@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0: Codex shortcuts and pipelines
+
+- Add native agent and pipeline shortcuts to the skill picker. Support leading
+  `@name` and the picker's `$name` form without copying agent instructions.
+- Discover configurable pipeline definitions, validate dependencies, attach
+  stage skills and worker references to reviewers, and gate native spawns on
+  completion, review and checkpoint status. Trust the new `SubagentStop` hook.
+- Reuse inherited registrations. On refresh, remove redundant project copies
+  owned by kload while keeping project overrides and unrelated files.
+
 ## 0.4.0: OpenCode support
 
 - **New OpenCode adapter** (`scripts/opencode.js`, plugin entry `opencode/kload.js`).
