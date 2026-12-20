@@ -227,9 +227,13 @@ function registerShortcuts(scope, cfg, entries, inherited, errors, updated) {
     const key = 'shortcut:' + name;
     const dest = pathsFor(scope, 'skill', name);
     const description = (entry.kind === 'agent' ? 'Agent: ' : 'Pipeline: ') + entry.description.slice(0, 880);
+    const usage = entry.kind === 'agent'
+      ? 'The agent can be named anywhere in the request. If its dispatch is missing, report that delegation is unavailable and check Kload registration and hook trust.'
+      : 'A pipeline must start the prompt. If its dispatch is missing, check the shortcut position and hook trust.';
     const text = `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n<!-- ${OWNER} -->\n\n` +
-      `Only on explicit invocation, follow the kload dispatch for ${entry.kind} ${entry.name}. ` +
-      'If the dispatch is missing, stop and report that the kload hook did not run. Do not perform this task yourself.\n';
+      'For discussion, examples or a request not to run it, respond normally without invoking this shortcut. ' +
+      `When asked to run ${entry.kind} ${entry.name}, follow its Kload dispatch. ${usage} ` +
+      'Never perform the delegated task yourself.\n';
     if (atomicWrite(dest.view, text)) updated.push(key);
     fs.mkdirSync(path.dirname(dest.link), { recursive: true });
     if (!exists(dest.link)) fs.symlinkSync(dest.target, dest.link);
@@ -388,13 +392,19 @@ function deny(event, message) {
     additionalContext: `KLOAD DELIVERY FAILED. Do not perform the task. Report this error: ${reason}` } };
 }
 
-function contextOutput(input, snaps, channel) {
-  if (!snaps.length) return null;
-  const text = snaps.map(bundle).join('\n\n');
-  const limit = Math.min(...snaps.map((s) => s.cfg.maxContextBytes));
+function contextOutput(input, snaps, channel, agents = []) {
+  if (!snaps.length && !agents.length) return null;
+  const parts = snaps.map(bundle);
+  const messages = snaps.map(s => `kload: ${s.kind} ${s.name}: ${s.records.length}/${s.records.length} knowledge files attached`);
+  if (agents.length) {
+    parts.unshift(agentDispatch(agents));
+    messages.unshift('kload: ' + agents.map(name => 'agent ' + name).join(', ') + ' mentioned');
+  }
+  const text = parts.join('\n\n');
+  const limit = snaps.length ? Math.min(...snaps.map(s => s.cfg.maxContextBytes)) : config(input.cwd || process.cwd()).maxContextBytes;
   if (Buffer.byteLength(text) > limit) throw new Error(`Combined knowledge payload exceeds maxContextBytes (${limit})`);
   for (const snap of snaps) logReceipt(input, snap, channel);
-  return { systemMessage: snaps.map((s) => `kload: ${s.kind} ${s.name}: ${s.records.length}/${s.records.length} knowledge files attached`).join('\n'),
+  return { systemMessage: messages.join('\n'),
     hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: text } };
 }
 
@@ -405,10 +415,7 @@ function strings(value) {
   return [];
 }
 
-function routePrompt(prompt, entries) {
-  const match = /^\s*([@$])([a-zA-Z0-9][\w-]*)(?=\s|$)/.exec(prompt);
-  if (!match) return null;
-  const [, prefix, name] = match;
+function shortcutRoute(prefix, name, entries) {
   if (prefix === '@') {
     for (const kind of ['agent', 'pipeline']) {
       const key = kind + ':' + name;
@@ -416,6 +423,41 @@ function routePrompt(prompt, entries) {
     }
   }
   return entries.get('shortcut:' + name)?.route;
+}
+
+// Only a leading shortcut may create pipeline state. Agent mentions provide
+// conditional guidance. PreToolUse validates dependencies at actual launch.
+function routePrompt(prompt, entries) {
+  const leading = /^\s*([@$])([a-zA-Z0-9][\w-]*)(?=\s|$)/.exec(prompt);
+  const route = leading && shortcutRoute(leading[1], leading[2], entries);
+  if (route?.startsWith('pipeline:')) return { route, agents: [] };
+  const direct = entries.get(route);
+  if (direct?.error) throw new Error(direct.name + ': ' + direct.error);
+  const agents = new Set();
+  const add = name => {
+    const agent = entries.get('agent:' + name);
+    if (agent && !agent.error) agents.add(agent.name);
+  };
+  const mentions = /(?:^|[\s(\[])([@$])([a-zA-Z0-9][\w-]*)(?=$|[\s,;:!?)\]]|\.(?![\w-]))/g;
+  for (const [, prefix, name] of prompt.matchAll(mentions)) {
+    const key = shortcutRoute(prefix, name, entries);
+    if (key?.startsWith('agent:')) add(key.slice('agent:'.length));
+    else if (!key && prefix === '@' && name.startsWith('agent-')) add(name.slice(6));
+  }
+  for (const [, name] of prompt.matchAll(/(?:^|\s)([\w-]+)\s+agent(?![\w-])/gi)) add(name);
+  for (const [, name] of prompt.matchAll(/(?:^|\s)agent\s+([\w-]+)(?=$|[\s,;:!?)\]]|\.(?![\w-]))/gi)) add(name);
+  return { route, agents: [...agents] };
+}
+
+function agentDispatch(agents) {
+  return [
+    'Use the following routes only if the user requests delegation to the named agent. ' +
+    'A mention alone is not permission. For discussion, quoted examples or negated requests, do not launch.',
+    ...agents.map(name => `Kload dispatch: agent ${name}. If requested, call spawn_agent with agent_type="${name}".`),
+    'Derive each requested task from the whole user message, including file paths and constraints before the name. ' +
+    'Ask if the task is unclear. Start a fresh child without inherited context and wait for its result. ' +
+    'The child receives its own instructions and knowledge. If unavailable, report the failure. Never substitute another agent or do the delegated work yourself.',
+  ].join('\n');
 }
 
 function dispatchOutput(input, text, limit) {
@@ -516,23 +558,16 @@ function handle(input) {
     const entries = capabilities(cwd);
     const ti = input.tool_input || {};
     const spawning = event === 'PreToolUse' && ['spawn_agent', 'Agent', 'Task'].includes(input.tool_name);
-    const route = event === 'UserPromptSubmit' && !input.agent_id && routePrompt(input.prompt, entries);
+    const { route, agents } = event === 'UserPromptSubmit' && !input.agent_id
+      ? routePrompt(String(input.prompt || ''), entries) : { agents: [] };
     if (spawning || event === 'SubagentStart' || event === 'SubagentStop' || (event === 'UserPromptSubmit' && !input.agent_id)) {
       const result = pipelineEvent(input, cwd, entries, route, spawning && (ti.agent_type || ti.subagent_type || 'default'));
       if (result || event === 'SubagentStop') return result;
     }
     if (event === 'UserPromptSubmit') {
-      if (route) {
-        const agent = loadEntry(entries.get(route), cwd);
-        if (!agent || agent.kind !== 'agent') throw new Error('Unavailable shortcut: ' + route);
-        return dispatchOutput(input, `Kload dispatch: agent ${agent.name}.\n` +
-          `The user explicitly requests native delegation. Call spawn_agent with agent_type="${agent.name}", fork_context=false, ` +
-          'and the task after the shortcut. Ask for the task if missing. Wait for the child and report its result. ' +
-          'The child receives its own instructions and knowledge. Never substitute another agent or do the work yourself. ' +
-          'If unavailable, stop and suggest a fresh thread.', agent.cfg.maxContextBytes);
-      }
       const names = [...new Set([...String(input.prompt || '').matchAll(/(?:^|[\s(])\$([a-zA-Z0-9][a-zA-Z0-9_-]*)(?![\w:-])/g)].map((m) => m[1]))];
-      return contextOutput(input, names.map((n) => loadEntry(entries.get(`skill:${n}`), cwd)).filter(Boolean), 'explicit-skill');
+      const skills = names.map(n => loadEntry(entries.get('skill:' + n), cwd)).filter(Boolean);
+      return contextOutput(input, skills, 'explicit-skill', agents);
     }
     if (event === 'SubagentStart') {
       const snap = loadEntry(entries.get(`agent:${input.agent_type}`), cwd);

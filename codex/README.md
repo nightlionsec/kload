@@ -65,16 +65,23 @@ Source changes that affect agent model settings also require a fresh thread.
 
 ## Shortcuts
 
-Start the prompt with `@proofreader check the introduction`, or choose
-`proofreader` in the `@` picker (it inserts `$proofreader`). The generated skill
-only names the route. The prompt hook asks Codex to spawn the named native
-agent and wait for it. This is model-mediated delegation, not a new CLI
-command. Check the child and its receipt; a shortcut alone is not proof of
-execution. You can still ask for native delegation without using a shortcut.
+Mention an agent anywhere in a request. The `@` picker inserts `$proofreader`.
+All of these examples identify the same registered agent.
+
+- `Can you have @proofreader check the introduction?`
+- `draft.md — please run $proofreader on this.`
+- `Use the proofreader agent to check the introduction.`
+
+The hook supplies the agent name and asks Codex to interpret the whole
+message, including paths and constraints before the mention. Codex decides
+whether the user asked to delegate. Discussion, quoted examples and requests
+to skip an agent should not launch it. Check the child and its knowledge
+receipt to verify execution. A mention alone does not establish that it ran.
 
 Existing skills keep their `$name`. If a name is taken, the picker shortcut
-uses `agent-name` or `pipeline-name`. A literal leading `@name` prefers the
-agent, then the pipeline. Mentions later in prose do not start workflows.
+uses `agent-name` or `pipeline-name`. A literal `@name` prefers the agent.
+The Claude-style `@agent-name` also works when no exact route takes priority.
+Only a leading pipeline shortcut starts a pipeline and records run state.
 Set `"agentShortcuts": false` to omit agent picker entries. Use `$skill-name`
 as before for ordinary skills. Only use definitions from trusted sources.
 

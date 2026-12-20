@@ -73,11 +73,49 @@ test('direct mentions and picker shortcuts dispatch only explicit requests', () 
     assert.match(text, /spawn_agent with agent_type="writer"/);
     assert.doesNotMatch(text, /writer knowledge/);
   }
-  assert.equal(run.prompt('Discuss @writer without invoking it'), null);
   assert.equal(run.prompt('@writer.md look here'), null);
   assert.equal(run.prompt('@unknown task'), null);
   assert.match(fs.readFileSync(path.join(skills, 'writer/SKILL.md'), 'utf8'), /name: writer/);
   assert.match(run.start('writer', 'native').hookSpecificOutput.additionalContext, /writer knowledge/);
+});
+
+test('agent requests can put the task before or around a mention', () => {
+  const run = session();
+  for (const prompt of ['draft.txt can we run $writer on this.', 'Have @writer edit the draft.',
+    'Could you send this to @writer?', 'Use the writer agent for this.', 'Ask agent writer to edit.',
+    'Please have @agent-writer edit this.']) {
+    const text = run.prompt(prompt)?.hookSpecificOutput.additionalContext;
+    assert.match(text, /Kload dispatch: agent writer\./, prompt);
+    assert.match(text, /spawn_agent with agent_type="writer"/);
+    assert.match(text, /whole user message/);
+    assert.doesNotMatch(text, /writer knowledge|task after the shortcut/);
+  }
+  const view = fs.readFileSync(path.join(skills, 'writer/SKILL.md'), 'utf8');
+  assert.doesNotMatch(view, /hook did not run/);
+  assert.match(view, /discussion/);
+});
+
+test('mentions only provide conditional guidance and never start an inline pipeline', () => {
+  const run = session();
+  for (const prompt of ['Discuss @writer without invoking it', 'Do not run $writer.', 'Why did @writer fail?']) {
+    const text = run.prompt(prompt).hookSpecificOutput.additionalContext;
+    assert.match(text, /only if the user requests delegation/i);
+    assert.doesNotMatch(text, /user explicitly requests|writer knowledge/);
+  }
+  for (const prompt of ['mail@writer', 'See @writer.md', 'See @writer/subdir', 'See @writer-other',
+    'Use a writer for the draft', 'Discuss $publish or @publish', 'look at `$writer`', 'See agent writer.md']) {
+    assert.equal(run.prompt(prompt), null, prompt);
+  }
+  assert.match(run.pre('publisher').systemMessage, /prerequisites/);
+});
+
+test('multiple mentions retain skill knowledge and distinct agent names', () => {
+  const run = session();
+  const text = run.prompt('Ask $writer and @reviewer to use $style. Start with @writer.').hookSpecificOutput.additionalContext;
+  assert.equal(text.match(/agent_type="writer"/g).length, 1);
+  assert.match(text, /agent_type="reviewer"/);
+  assert.match(text, /style knowledge/);
+  assert.doesNotMatch(text, /writer knowledge|reviewer knowledge/);
 });
 
 test('reviewer inherits exact worker and skill knowledge, checkpoint gates later launches', () => {
@@ -159,6 +197,8 @@ test('existing skills keep their names and foreign files stay untouched', () => 
   const run = session();
   assert.match(run.prompt('$style task').hookSpecificOutput.additionalContext, /style knowledge/);
   assert.match(run.prompt('$agent-style task').systemMessage, /agent style/);
+  assert.match(run.prompt('Please run $agent-style here.').hookSpecificOutput.additionalContext, /agent_type="style"/);
+  assert.doesNotMatch(run.prompt('Use $style here.').hookSpecificOutput.additionalContext, /agent_type=/);
   assert.match(run.prompt('$agent-foreign task').systemMessage, /agent foreign/);
   assert.equal(fs.readFileSync(foreign, 'utf8'), 'Not managed');
 });

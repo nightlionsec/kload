@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1: Codex agent mentions in natural language
+
+- Recognize registered agents throughout a request, including picker shortcuts
+  and phrases such as “use the proofreader agent.” Keep context before the name.
+- Distinguish discussion from requests to delegate. Remove the misleading hook
+  failure diagnosis when a shortcut has no dispatch.
+- Keep pipeline starts explicit and preserve ordinary skill knowledge delivery.
+  Claude Code and OpenCode are unchanged.
+
 ## 0.5.0: Codex shortcuts and pipelines
 
 - Add native agent and pipeline shortcuts to the skill picker. Support leading

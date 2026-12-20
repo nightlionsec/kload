@@ -67,7 +67,7 @@ class Fixture:
             if "shell_command" in tools:
                 return self.call("shell_command", {"command": command})
             raise AssertionError("No native shell tool: " + str(list(tools)))
-        if self.mode in ("agent", "agent-missing", "shortcut", "picker", "pipeline"):
+        if self.mode in ("agent", "agent-missing", "shortcut", "picker", "inline", "pipeline"):
             if self.mode == "agent-missing" and self.parent_calls:
                 assert "AGENT_BODY_MARKER" not in text, "missing knowledge did not block native spawning"
                 assert "kload:" in text and "payload.md" in text, "missing-knowledge denial was not returned to the parent"
@@ -81,8 +81,10 @@ class Fixture:
                 self.child_delivered.set()
                 return self.message("Native child agent delivery verified.\nKLOAD: DONE")
             if self.parent_calls == 0:
-                if self.mode in ("shortcut", "picker"):
+                if self.mode in ("shortcut", "picker", "inline"):
                     assert "Kload dispatch: agent delivery-agent." in text
+                    assert "whole user message" in text
+                    assert "AGENT_BODY_MARKER" not in text
                 if self.mode == "pipeline":
                     assert "Kload dispatch: pipeline delivery-flow." in text
                 self.parent_calls += 1
@@ -95,6 +97,8 @@ class Fixture:
                 args = {message_key: "Report the injected fixture; do not read any files.", "agent_type": "delivery-agent"}
                 if "fork_context" in props:
                     args["fork_context"] = False
+                if "fork_turns" in props:
+                    args["fork_turns"] = "none"
                 if self.mode == "agent-missing":
                     (self.project / ".claude/knowledge/payload.md").unlink()
                 call = self.call("spawn_agent", args)
@@ -222,6 +226,7 @@ requires_openai_auth = false
                        "agent": "Spawn the delivery-agent agent for the diagnostic, without forking context, and wait for it.",
                        "shortcut": "@delivery-agent run the diagnostic",
                        "picker": "$delivery-agent run the diagnostic",
+                       "inline": "For this diagnostic can we run $delivery-agent on the example?",
                        "pipeline": "@delivery-flow run the diagnostic",
                        "agent-missing": "Spawn the delivery-agent agent for the diagnostic and report any dependency failure."}
             for mode, prompt in prompts.items():
@@ -251,7 +256,7 @@ requires_openai_auth = false
                 else:
                     print(f"PASS {mode}: complete {len(payload.encode())}-byte payload in actual Codex model request; sha256={hashlib.sha256(payload.encode()).hexdigest()}")
             if "agent" in fixture.delivered:
-                print("PASS native child received knowledge with fork_context=false; no Claude model copied")
+                print("PASS native child received knowledge independently with the inherited Codex model")
         finally:
             server.shutdown()
 

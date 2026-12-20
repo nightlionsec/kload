@@ -13,9 +13,9 @@ Each host has its own adapter over a shared resolver, and each works standalone:
   See [Installing for OpenCode](#installing-for-opencode), and
   [kload for OpenCode](opencode/README.md) for the full reference.
 - **Codex**: [Build, install, and use kload for Codex](codex/README.md).
-  Type `@name task` or use the skill picker to delegate to a native agent or
-  start a [reviewed pipeline](codex/README.md#pipelines). Knowledge loads in
-  the child, not just the parent conversation.
+  Mention `@name` or a picker shortcut anywhere in an agent request. Start a
+  [reviewed pipeline](codex/README.md#pipelines) with its shortcut first.
+  Each child receives its own declared knowledge.
 
 ```
 Loading knowledge files · kload-demo agent

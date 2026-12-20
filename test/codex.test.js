@@ -112,6 +112,7 @@ test('missing knowledge denies native spawning and explicit skill use', () => {
   const denied = C.handle(input('PreToolUse', { tool_name: 'spawn_agent', tool_input: { agent_type: 'unavailable' } }));
   assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /absent.md/);
+  assert.equal(C.handle(input('UserPromptSubmit', { prompt: '@unavailable task' })).decision, 'block');
   assert.equal(C.handle(input('UserPromptSubmit', { prompt: '$unavailable-skill' })).decision, 'block');
   const child = C.handle(input('SubagentStart', { agent_type: 'unavailable' }));
   assert.match(child.hookSpecificOutput.additionalContext, /KLOAD DELIVERY FAILED/);
